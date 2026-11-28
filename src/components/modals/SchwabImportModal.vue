@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { ref, watch, onMounted } from 'vue';
-import { mergeWithMultisetDeduplication } from '../../parsers/deduplicator';
-import { parseSchwabContent, type SchwabParseResult, type DetectedTransfer } from '../../parsers/schwabParser';
+import { computed, onMounted, ref, watch } from 'vue';
+import {
+  analyzeDeduplication,
+  applyDeduplicationDecisions
+} from '../../parsers/deduplicator';
+import { parseSchwabContent, type DetectedTransfer, type SchwabParseResult } from '../../parsers/schwabParser';
 import { fetchHistoricalStockPrice } from '../../services/historicalPrice';
 import { showNotification } from '../../services/notification';
 import { useMarketStore } from '../../stores/market';
 import { usePortfolioStore } from '../../stores/portfolio';
+import type { ConflictResolution, TickerAliasSuggestion } from '../../types/portfolio';
 
 const props = defineProps<{
   show: boolean;
@@ -22,10 +26,13 @@ const marketStore = useMarketStore();
 
 const fileInput = ref<HTMLInputElement | null>(null);
 const schwabImportData = ref<SchwabParseResult | null>(null);
+const rawFileContent = ref<string>('');
+const rawFileName = ref<string>('');
 const schwabImportMode = ref<'merge' | 'replace'>('merge');
 const showSkippedDetails = ref(false);
 const isSearchingTransferPrices = ref(false);
 const customTransferPrices = ref<Record<string, number>>({});
+const conflictDecisions = ref<Record<string, ConflictResolution>>({});
 
 onMounted(() => {
   loadCustomTransferPrices();
@@ -49,32 +56,42 @@ watch(
       await processFile(file);
     } else if (!show) {
       schwabImportData.value = null;
+      rawFileContent.value = '';
+      rawFileName.value = '';
+      conflictDecisions.value = {};
     }
   },
   { immediate: true }
 );
 
+function parseLoadedContent(text: string, name: string) {
+  const result = parseSchwabContent(text, name, {
+    customTransferPrices: customTransferPrices.value,
+    existingTransactions: store.transactions,
+    resolveTickerFn: (s: string) => store.resolveTicker(s)
+  });
+
+  if (result.detectedTransfers) {
+    result.detectedTransfers.forEach((item) => {
+      const transferKey = `${store.resolveTicker(item.ticker)}_${item.date}`;
+      if (customTransferPrices.value[transferKey] !== undefined && customTransferPrices.value[transferKey] > 0) {
+        item.price = customTransferPrices.value[transferKey];
+        item.sourceLabel = 'Saved / Custom';
+      }
+    });
+  }
+
+  schwabImportData.value = result;
+  conflictDecisions.value = {};
+}
+
 async function processFile(file: File) {
   loadCustomTransferPrices();
   try {
     const text = await file.text();
-    const result = parseSchwabContent(text, file.name, {
-      customTransferPrices: customTransferPrices.value,
-      resolveTickerFn: (s: string) => store.resolveTicker(s)
-    });
-    
-    // Check saved transfer prices for detected transfers
-    if (result.detectedTransfers) {
-      result.detectedTransfers.forEach((item) => {
-        const transferKey = `${store.resolveTicker(item.ticker)}_${item.date}`;
-        if (customTransferPrices.value[transferKey] !== undefined && customTransferPrices.value[transferKey] > 0) {
-          item.price = customTransferPrices.value[transferKey];
-          item.sourceLabel = 'Saved / Custom';
-        }
-      });
-    }
-
-    schwabImportData.value = result;
+    rawFileContent.value = text;
+    rawFileName.value = file.name;
+    parseLoadedContent(text, file.name);
   } catch (err: any) {
     console.error('Error reading Schwab file:', err);
     showNotification(`Failed to read file: ${err.message}`, 'error');
@@ -88,6 +105,49 @@ function handleFileInputChange(event: Event) {
     processFile(file);
   }
   if (target) target.value = '';
+}
+
+const dedupAnalysis = computed(() => {
+  if (!schwabImportData.value) return null;
+  return analyzeDeduplication(store.transactions, schwabImportData.value.transactions, {
+    resolveTickerFn: (s?: string | null) => store.resolveTicker(s)
+  });
+});
+
+const mergePreviewCounts = computed(() => {
+  if (!dedupAnalysis.value) {
+    return { toAdd: 0, toReplace: 0, toSkip: 0 };
+  }
+  let toReplace = 0;
+  let extraAdd = 0;
+  let conflictSkips = 0;
+  dedupAnalysis.value.conflicts.forEach(c => {
+    const res = conflictDecisions.value[c.id] || c.defaultResolution;
+    if (res === 'replace') toReplace++;
+    else if (res === 'import_new') extraAdd++;
+    else conflictSkips++;
+  });
+  return {
+    toAdd: dedupAnalysis.value.newTrades.length + extraAdd,
+    toReplace,
+    toSkip: dedupAnalysis.value.exactDuplicates.length + conflictSkips
+  };
+});
+
+function setAllConflicts(resolution: ConflictResolution) {
+  if (!dedupAnalysis.value) return;
+  const next: Record<string, ConflictResolution> = { ...conflictDecisions.value };
+  dedupAnalysis.value.conflicts.forEach(c => {
+    next[c.id] = resolution;
+  });
+  conflictDecisions.value = next;
+}
+
+function applySuggestedAlias(suggestion: TickerAliasSuggestion) {
+  store.addTickerAlias(suggestion.from, suggestion.to);
+  if (rawFileContent.value && rawFileName.value) {
+    parseLoadedContent(rawFileContent.value, rawFileName.value);
+  }
 }
 
 function updateTransferPriceInImport(ticker: string, date: string, newPrice: number | string) {
@@ -194,7 +254,6 @@ async function autoSearchAllTransferPrices() {
 async function executeSchwabImport() {
   if (!schwabImportData.value) return;
 
-  // Persist any reviewed/custom transfer prices to customTransferPrices and localStorage
   if (Array.isArray(schwabImportData.value.detectedTransfers)) {
     schwabImportData.value.detectedTransfers.forEach((item) => {
       if (item.price > 0) {
@@ -206,19 +265,22 @@ async function executeSchwabImport() {
 
   const newTrades = schwabImportData.value.transactions;
   let addedCount = 0;
-  let duplicateCount = 0;
+  let replacedCount = 0;
+  let skippedCount = 0;
 
   if (schwabImportMode.value === 'replace') {
-    await store.saveTransactions(newTrades);
+    await store.commitImportedTransactions(newTrades, `Schwab replace (${schwabImportData.value.fileName})`);
     addedCount = newTrades.length;
-  } else {
-    const { merged, addedCount: added, duplicateCount: dupes } = mergeWithMultisetDeduplication(store.transactions, newTrades);
-    await store.saveTransactions(merged);
-    duplicateCount = dupes;
-    addedCount = added;
+  } else if (dedupAnalysis.value) {
+    const res = applyDeduplicationDecisions(store.transactions, dedupAnalysis.value, conflictDecisions.value);
+    addedCount = res.addedCount;
+    replacedCount = res.replacedCount;
+    skippedCount = res.skippedCount;
+    if (addedCount > 0 || replacedCount > 0) {
+      await store.commitImportedTransactions(res.merged, `Schwab merge (${schwabImportData.value.fileName})`);
+    }
   }
 
-  // Auto-register stock tickers to marketPrices watchlist
   const priceUpdates: Record<string, number> = {};
   newTrades.forEach((t) => {
     if (t.assetType === 'Stock' && t.ticker) {
@@ -232,16 +294,23 @@ async function executeSchwabImport() {
     store.savePrices();
   }
 
-  const modeText = schwabImportMode.value === 'replace' ? 'replaced' : 'merged';
-  showNotification(
-    `Schwab report imported: ${addedCount} trades added${duplicateCount > 0 ? `, ${duplicateCount} duplicates skipped` : ''} (${modeText}).`,
-    'success'
-  );
+  if (schwabImportMode.value === 'merge' && addedCount === 0 && replacedCount === 0) {
+    showNotification(`Ledger is already up to date (${skippedCount} existing trades skipped).`, 'info');
+  } else {
+    const modeText = schwabImportMode.value === 'replace' ? 'replaced' : 'merged';
+    const parts = [`${addedCount} added`];
+    if (replacedCount > 0) parts.push(`${replacedCount} updated`);
+    if (skippedCount > 0) parts.push(`${skippedCount} duplicates skipped`);
+    showNotification(`Schwab report imported: ${parts.join(', ')} (${modeText}).`, 'success');
+  }
   closeSchwabModal();
 }
 
 function closeSchwabModal() {
   schwabImportData.value = null;
+  rawFileContent.value = '';
+  rawFileName.value = '';
+  conflictDecisions.value = {};
   emit('close');
 }
 
@@ -260,7 +329,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
     class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 overflow-y-auto"
   >
     <div
-      class="bg-gray-800 border border-gray-700 rounded-xl p-6 max-w-2xl w-full shadow-2xl space-y-5 my-8 max-h-[92vh] overflow-y-auto"
+      class="bg-gray-800 border border-gray-700 rounded-xl p-6 max-w-3xl w-full shadow-2xl space-y-5 my-8 max-h-[92vh] overflow-y-auto"
     >
       <!-- Fallback Dropzone if no file loaded -->
       <div v-if="!schwabImportData" class="space-y-4">
@@ -291,7 +360,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
         </div>
       </div>
 
-      <!-- Preview Modal Matching index.legacy.html lines 2025-2345 -->
+      <!-- Preview Modal -->
       <template v-else>
         <!-- Modal Header -->
         <div class="flex justify-between items-start border-b border-gray-700 pb-4">
@@ -367,6 +436,34 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
           </button>
         </div>
 
+        <!-- Possible Ticker Rename Suggestion Banner (Prevents Alias Drift Duplicates!) -->
+        <div
+          v-if="schwabImportMode === 'merge' && dedupAnalysis && dedupAnalysis.aliasSuggestions.length > 0"
+          class="bg-amber-950/40 border border-amber-600/60 rounded-xl p-3.5 space-y-2 text-xs"
+        >
+          <div class="font-bold text-amber-300 flex items-center gap-1.5">
+            <span>Possible Ticker Rename Detected (Prevent Duplicate Records)</span>
+          </div>
+          <div
+            v-for="s in dedupAnalysis.aliasSuggestions"
+            :key="`${s.from}_${s.to}`"
+            class="flex flex-wrap items-center justify-between gap-2 bg-gray-900/60 border border-amber-800/50 rounded-lg p-2.5"
+          >
+            <div class="text-gray-200">
+              Incoming <strong class="text-amber-300 font-mono">{{ s.from }}</strong> matches
+              <strong>{{ s.matchedCount }}</strong> existing <strong class="text-emerald-300 font-mono">{{ s.to }}</strong>
+              trade(s) on exact date, qty &amp; price.
+            </div>
+            <button
+              type="button"
+              @click="applySuggestedAlias(s)"
+              class="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white font-semibold rounded-lg transition cursor-pointer whitespace-nowrap"
+            >
+              Add Alias {{ s.from }} → {{ s.to }} &amp; Re-check
+            </button>
+          </div>
+        </div>
+
         <!-- Non-trade entries note -->
         <div v-if="schwabImportData.stats.skipped > 0" class="bg-gray-900/40 border border-gray-700/60 rounded-lg p-3 text-xs">
           <div
@@ -414,7 +511,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
                   </span>
                 </h4>
                 <p class="text-xs text-gray-400">
-                  Schwab cash exports do not include purchase prices for ACAT transferred positions. Review suggested prices or auto-search historical market close.
+                  Existing ledger transfer prices are automatically preserved. Review any pending $0 entries below.
                 </p>
               </div>
             </div>
@@ -424,13 +521,6 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
               :disabled="isSearchingTransferPrices"
               class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-xs font-semibold rounded-lg transition shadow flex items-center justify-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
             >
-              <svg v-if="isSearchingTransferPrices" class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24">
-                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
-                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
-              </svg>
-              <svg v-else class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-              </svg>
               <span>{{ isSearchingTransferPrices ? 'Searching Web...' : 'Auto-Search All from Web' }}</span>
             </button>
           </div>
@@ -442,7 +532,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
                   <th class="p-2.5">Security / Symbol</th>
                   <th class="p-2.5">Transfer Date</th>
                   <th class="p-2.5 text-right">Shares / Qty</th>
-                  <th class="p-2.5">Price Source & Status</th>
+                  <th class="p-2.5">Price Source &amp; Status</th>
                   <th class="p-2.5 text-right w-36">Cost Basis ($ / share)</th>
                   <th class="p-2.5 text-center">Action</th>
                 </tr>
@@ -487,11 +577,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
                         @click="searchSingleTransferPrice(item)"
                         :disabled="item.status === 'searching'"
                         class="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded border border-gray-700 text-[11px] transition inline-flex items-center gap-1"
-                        title="Fetch historical price on this transfer date via configured API / AI"
                       >
-                        <svg class="w-3 h-3 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                        </svg>
                         <span>Search</span>
                       </button>
                       <a
@@ -499,11 +585,7 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
                         target="_blank"
                         rel="noopener noreferrer"
                         class="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-emerald-400 rounded border border-gray-700 text-[11px] transition inline-flex items-center gap-1"
-                        title="Look up historical market close on Google in a new tab (no API key required)"
                       >
-                        <svg class="w-3 h-3 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-                        </svg>
                         <span>Google</span>
                       </a>
                     </div>
@@ -529,9 +611,9 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
                 class="mt-0.5 text-indigo-600 focus:ring-indigo-500"
               />
               <div>
-                <div class="text-sm font-semibold text-white">Merge & Deduplicate</div>
+                <div class="text-sm font-semibold text-white">Merge &amp; Smart Deduplicate</div>
                 <div class="text-xs text-gray-400 mt-0.5">
-                  Append only new trades to your current ledger. Existing trades matching date, symbol & action will not be duplicated.
+                  Appends only truly new trades. Exact duplicates and price/transfer conflicts are flagged before saving.
                 </div>
               </div>
             </label>
@@ -548,18 +630,102 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
               <div>
                 <div class="text-sm font-semibold text-white">Replace Entire Ledger</div>
                 <div class="text-xs text-gray-400 mt-0.5">
-                  Clear the current ledger and import this report as the complete record. Recommended for first full import.
+                  Replaces current ledger with this report. An automatic Undo snapshot is saved first.
                 </div>
               </div>
             </label>
           </div>
         </div>
 
+        <!-- Live 3-Way Deduplication Preview (Merge Mode) -->
+        <div
+          v-if="schwabImportMode === 'merge' && dedupAnalysis"
+          class="bg-gray-900/60 border border-gray-700/80 rounded-xl p-4 space-y-3"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-bold uppercase text-gray-300">Merge Deduplication Preview</span>
+            <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
+              <span class="px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-700/70 text-emerald-300 font-bold">
+                +{{ mergePreviewCounts.toAdd }} New
+              </span>
+              <span class="px-2 py-0.5 rounded bg-gray-800 border border-gray-700 text-gray-300">
+                {{ dedupAnalysis.exactDuplicates.length }} Exact Dupes Skipped
+              </span>
+              <span
+                v-if="dedupAnalysis.conflicts.length > 0"
+                class="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-700/70 text-amber-300 font-bold"
+              >
+                {{ dedupAnalysis.conflicts.length }} Conflict(s)
+              </span>
+            </div>
+          </div>
+
+          <!-- Conflict Resolution Table -->
+          <div v-if="dedupAnalysis.conflicts.length > 0" class="space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+              <span>Near-duplicates detected (defaulting to Skip so your existing priced/edited records are protected):</span>
+              <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  @click="setAllConflicts('skip')"
+                  class="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 border border-gray-600 text-gray-200 cursor-pointer"
+                >
+                  Skip All
+                </button>
+                <button
+                  type="button"
+                  @click="setAllConflicts('replace')"
+                  class="px-2 py-0.5 rounded bg-amber-950 hover:bg-amber-900 border border-amber-700 text-amber-200 cursor-pointer"
+                >
+                  Replace All
+                </button>
+              </div>
+            </div>
+            <div class="overflow-x-auto max-h-48 border border-amber-800/50 rounded-lg">
+              <table class="w-full text-left text-[11px] whitespace-nowrap font-mono">
+                <thead class="bg-gray-900 text-gray-400 border-b border-gray-700 font-sans">
+                  <tr>
+                    <th class="p-2">Date</th>
+                    <th class="p-2">Asset</th>
+                    <th class="p-2">Existing vs Incoming</th>
+                    <th class="p-2 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-800">
+                  <tr v-for="c in dedupAnalysis.conflicts" :key="c.id" class="hover:bg-gray-800/40">
+                    <td class="p-2 text-gray-400">{{ c.incoming.date }}</td>
+                    <td class="p-2">
+                      <span class="font-bold text-white">{{ c.incoming.ticker }}</span>
+                      <span class="text-gray-400 ml-1">({{ c.incoming.quantity }})</span>
+                    </td>
+                    <td class="p-2 font-sans text-amber-200">{{ c.summary }}</td>
+                    <td class="p-2 text-right font-sans">
+                      <select
+                        :value="conflictDecisions[c.id] || c.defaultResolution"
+                        @change="conflictDecisions[c.id] = ($event.target as HTMLSelectElement).value as ConflictResolution"
+                        class="bg-gray-800 border border-gray-600 rounded px-2 py-1 text-[11px] text-white cursor-pointer"
+                      >
+                        <option value="skip">Skip (Keep Existing)</option>
+                        <option value="replace">Replace Existing</option>
+                        <option value="import_new">Import as New</option>
+                      </select>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
         <!-- Sample Trades Preview -->
         <div>
           <div class="flex justify-between items-center mb-1.5">
-            <span class="text-xs font-semibold uppercase text-gray-400">Sample Parsed Transactions (First 5)</span>
-            <span class="text-[11px] text-gray-500">Total ready: {{ schwabImportData.transactions.length }}</span>
+            <span class="text-xs font-semibold uppercase text-gray-400">
+              {{ schwabImportMode === 'merge' && dedupAnalysis ? 'New Trades Preview (First 5)' : 'Sample Parsed Transactions (First 5)' }}
+            </span>
+            <span class="text-[11px] text-gray-500">
+              {{ schwabImportMode === 'merge' && dedupAnalysis ? `${dedupAnalysis.newTrades.length} new ready` : `Total ready: ${schwabImportData.transactions.length}` }}
+            </span>
           </div>
           <div class="overflow-x-auto max-h-48 border border-gray-700/70 rounded-lg">
             <table class="w-full text-left text-xs whitespace-nowrap">
@@ -576,7 +742,14 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
               </thead>
               <tbody class="divide-y divide-gray-700/40">
                 <tr
-                  v-for="t in schwabImportData.transactions.slice(0, 5)"
+                  v-if="schwabImportMode === 'merge' && dedupAnalysis && dedupAnalysis.newTrades.length === 0"
+                >
+                  <td colspan="7" class="p-4 text-center text-gray-400">
+                    All trades in this file are already present in your ledger.
+                  </td>
+                </tr>
+                <tr
+                  v-for="t in (schwabImportMode === 'merge' && dedupAnalysis ? dedupAnalysis.newTrades : schwabImportData.transactions).slice(0, 5)"
                   :key="t.id"
                   class="hover:bg-gray-700/20"
                 >
@@ -634,7 +807,12 @@ function formatNumber(val: number | string | undefined | null, decimals = 2): st
               <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
               </svg>
-              Confirm Import ({{ schwabImportData.transactions.length }} Trades)
+              <span v-if="schwabImportMode === 'replace'">
+                Replace Ledger ({{ schwabImportData.transactions.length }} Trades)
+              </span>
+              <span v-else>
+                Confirm Merge (+{{ mergePreviewCounts.toAdd }} New{{ mergePreviewCounts.toReplace > 0 ? `, ${mergePreviewCounts.toReplace} Updated` : '' }}, {{ mergePreviewCounts.toSkip }} Skipped)
+              </span>
             </button>
           </div>
         </div>

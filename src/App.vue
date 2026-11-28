@@ -9,6 +9,7 @@ import AiResearchModal from './components/modals/AiResearchModal.vue';
 import AllocationModal from './components/modals/AllocationModal.vue';
 import ClearConfirmModal from './components/modals/ClearConfirmModal.vue';
 import CurrencyModal from './components/modals/CurrencyModal.vue';
+import DataHealthModal from './components/modals/DataHealthModal.vue';
 import EditTransactionModal from './components/modals/EditTransactionModal.vue';
 import IbkrImportModal from './components/modals/IbkrImportModal.vue';
 import OptionsHistoryModal from './components/modals/OptionsHistoryModal.vue';
@@ -45,6 +46,7 @@ const showStorageModal = ref(false);
 const showAliasesModal = ref(false);
 const showCurrencyModal = ref(false);
 const showClearConfirm = ref(false);
+const showDataHealthModal = ref(false);
 
 const editingTx = ref<Transaction | null>(null);
 
@@ -95,6 +97,7 @@ function handleSelectIbkrFile(file: File) {
         @open-currency-modal="showCurrencyModal = true"
         @open-settings-modal="showSettingsModal = true"
         @open-clear-confirm="showClearConfirm = true"
+        @open-data-health="showDataHealthModal = true"
       />
 
       <!-- Top KPI Mini Cards (6 cards across) -->
@@ -133,7 +136,10 @@ function handleSelectIbkrFile(file: File) {
           <OptionsTable />
 
           <!-- Full Transaction Ledger Table -->
-          <LedgerTable @edit-transaction="handleEditTransaction" />
+          <LedgerTable
+            @edit-transaction="handleEditTransaction"
+            @open-data-health="showDataHealthModal = true"
+          />
         </div>
       </div>
 
@@ -191,6 +197,11 @@ function handleSelectIbkrFile(file: File) {
       <ClearConfirmModal
         :show="showClearConfirm"
         @close="showClearConfirm = false"
+      />
+      <DataHealthModal
+        :show="showDataHealthModal"
+        @close="showDataHealthModal = false"
+        @edit-transaction="handleEditTransaction"
       />
 
       <!-- Floating Notification Toast -->

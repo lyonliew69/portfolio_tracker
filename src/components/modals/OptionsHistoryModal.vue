@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computeOptionStrategyBreakdown } from '../../engine/analytics';
 import { formatPercent } from '../../services/fx';
 import { useCurrencyStore } from '../../stores/currency';
 import { usePortfolioStore } from '../../stores/portfolio';
-import type { RealizedOptionRecord } from '../../types/portfolio';
+import type { OptionStrategyType, RealizedOptionRecord } from '../../types/portfolio';
 
-defineProps<{
+const props = defineProps<{
   show: boolean;
 }>();
 
@@ -17,12 +18,13 @@ const store = usePortfolioStore();
 const currencyStore = useCurrencyStore();
 
 const currentYear = new Date().getFullYear().toString();
-const activeTab = ref<'trades' | 'yearly'>('trades');
+const activeTab = ref<'trades' | 'strategy' | 'yearly'>('trades');
 const yearFilter = ref(currentYear);
 const dateFrom = ref('');
 const dateTo = ref('');
 const tickerFilter = ref('ALL');
 const outcomeFilter = ref<string>('ALL');
+const strategyFilter = ref<'ALL' | OptionStrategyType>('ALL');
 const searchQuery = ref('');
 const sortKey = ref<keyof RealizedOptionRecord>('date');
 const sortAsc = ref(false);
@@ -53,6 +55,7 @@ function resetFilters() {
   dateTo.value = '';
   tickerFilter.value = 'ALL';
   outcomeFilter.value = 'ALL';
+  strategyFilter.value = 'ALL';
   searchQuery.value = '';
   page.value = 1;
 }
@@ -72,6 +75,9 @@ const filteredRecords = computed(() => {
   if (tickerFilter.value !== 'ALL') {
     list = list.filter(r => r.ticker === tickerFilter.value);
   }
+  if (strategyFilter.value !== 'ALL') {
+    list = list.filter(r => r.strategy === strategyFilter.value);
+  }
   if (outcomeFilter.value !== 'ALL') {
     if (outcomeFilter.value === 'EXPIRED') {
       list = list.filter(r => r.closingType === 'Expired');
@@ -90,6 +96,7 @@ const filteredRecords = computed(() => {
     list = list.filter(r =>
       r.ticker.toLowerCase().includes(q) ||
       (r.strike && String(r.strike).includes(q)) ||
+      (r.strategy && r.strategy.toLowerCase().includes(q)) ||
       r.date.includes(q)
     );
   }
@@ -101,6 +108,8 @@ const filteredRecords = computed(() => {
       valA = new Date(valA).getTime();
       valB = new Date(valB).getTime();
     }
+    if (valA === undefined || valA === null) valA = -Infinity;
+    if (valB === undefined || valB === null) valB = -Infinity;
     if (valA < valB) return sortAsc.value ? -1 : 1;
     if (valA > valB) return sortAsc.value ? 1 : -1;
     return 0;
@@ -136,6 +145,10 @@ const summaryStats = computed(() => {
   const winRate = (wins + losses) > 0 ? (wins / (wins + losses)) * 100 : 0;
 
   return { totalPL, wins, losses, breakeven, expirePL, assignPL, closePL, totalFees, totalTrades, winRate };
+});
+
+const strategyBreakdown = computed(() => {
+  return computeOptionStrategyBreakdown(filteredRecords.value);
 });
 
 const optionsYearlySummary = computed(() => {
@@ -216,6 +229,21 @@ function toggleSort(key: keyof RealizedOptionRecord) {
     sortAsc.value = false;
   }
 }
+
+function selectStrategyFromBreakdown(strategy: OptionStrategyType) {
+  strategyFilter.value = strategy;
+  page.value = 1;
+  activeTab.value = 'trades';
+}
+
+function handleKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && props.show) {
+    emit('close');
+  }
+}
+
+onMounted(() => window.addEventListener('keydown', handleKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', handleKeydown));
 </script>
 
 <template>
@@ -236,7 +264,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                 {{ filteredRecords.length }} Trades
               </span>
             </div>
-            <p class="text-xs text-gray-400">Complete historical closed options trades, expirations, and assignments</p>
+            <p class="text-xs text-gray-400">Closed options trades, strategy attribution, holding periods, expirations &amp; assignments</p>
           </div>
         </div>
 
@@ -247,7 +275,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               {{ currencyStore.formatMoney(summaryStats.totalPL, { sign: true }) }}
             </div>
           </div>
-          <button @click="emit('close')" class="text-gray-400 hover:text-white text-xl px-2 py-1 rounded-lg hover:bg-gray-800 transition">
+          <button @click="emit('close')" class="text-gray-400 hover:text-white text-xl px-2 py-1 rounded-lg hover:bg-gray-800 transition cursor-pointer" title="Close (Esc)">
             ✕
           </button>
         </div>
@@ -258,14 +286,8 @@ function toggleSort(key: keyof RealizedOptionRecord) {
         <!-- Multi-Dimensional Filter Controls Bar -->
         <div class="bg-gray-850 border border-gray-800 rounded-xl p-3.5 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2.5">
-            <!-- Year Pills -->
             <div class="flex items-center gap-1.5 flex-wrap">
-              <span class="text-xs font-semibold text-gray-400 mr-1 flex items-center gap-1">
-                <svg class="w-3.5 h-3.5 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                </svg>
-                Year:
-              </span>
+              <span class="text-xs font-semibold text-gray-400 mr-1">Year:</span>
               <button
                 type="button"
                 @click="setYear('ALL')"
@@ -286,21 +308,15 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               </button>
             </div>
 
-            <!-- Reset Filters -->
             <button
               @click="resetFilters"
               class="text-xs text-gray-400 hover:text-emerald-400 flex items-center gap-1 transition px-2 py-1 rounded bg-gray-800/80 hover:bg-gray-800 border border-gray-700 cursor-pointer"
             >
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-              </svg>
               Reset Filters
             </button>
           </div>
 
-          <!-- Secondary Filter Controls: Date Range, Ticker, Outcome, Search -->
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1 text-xs">
-            <!-- Date From -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 pt-1 text-xs">
             <div class="flex items-center gap-1.5 bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 overflow-hidden">
               <span class="text-gray-400 whitespace-nowrap text-[11px] shrink-0">From:</span>
               <input
@@ -311,7 +327,6 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               />
             </div>
 
-            <!-- Date To -->
             <div class="flex items-center gap-1.5 bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 overflow-hidden">
               <span class="text-gray-400 whitespace-nowrap text-[11px] shrink-0">To:</span>
               <input
@@ -322,26 +337,39 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               />
             </div>
 
-            <!-- Ticker Filter -->
             <div class="relative">
               <select
                 v-model="tickerFilter"
                 @change="page = 1"
                 class="w-full bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 text-gray-200 focus:outline-none focus:border-emerald-500 text-xs cursor-pointer"
               >
-                <option value="ALL">All Underlying Tickers</option>
+                <option value="ALL">All Tickers</option>
                 <option v-for="t in availableTickers" :key="t" :value="t">{{ t }}</option>
               </select>
             </div>
 
-            <!-- Closing Action / Outcome Filter -->
+            <div class="relative">
+              <select
+                v-model="strategyFilter"
+                @change="page = 1"
+                class="w-full bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 text-gray-200 focus:outline-none focus:border-emerald-500 text-xs cursor-pointer"
+              >
+                <option value="ALL">All Strategies</option>
+                <option value="Short Put">Short Put (CSP)</option>
+                <option value="Short Call">Short Call (CC)</option>
+                <option value="Long Call">Long Call</option>
+                <option value="Long Put">Long Put</option>
+                <option value="Spread">Spread</option>
+              </select>
+            </div>
+
             <div class="relative">
               <select
                 v-model="outcomeFilter"
                 @change="page = 1"
                 class="w-full bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 text-gray-200 focus:outline-none focus:border-emerald-500 text-xs cursor-pointer"
               >
-                <option value="ALL">All Closing Actions</option>
+                <option value="ALL">All Outcomes</option>
                 <option value="EXPIRED">Expired OTM</option>
                 <option value="ASSIGNED">Assigned ITM</option>
                 <option value="CLOSED">Early Closed / Rolled</option>
@@ -350,16 +378,12 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               </select>
             </div>
 
-            <!-- Search Query -->
             <div class="flex items-center gap-1.5 bg-gray-800/90 border border-gray-700 rounded-lg px-2.5 py-1.5 focus-within:border-emerald-500">
-              <svg class="w-3.5 h-3.5 text-gray-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-              </svg>
               <input
                 type="text"
                 v-model="searchQuery"
                 @input="page = 1"
-                placeholder="Search ticker or strike..."
+                placeholder="Search ticker/strike..."
                 class="bg-transparent text-gray-200 placeholder-gray-500 focus:outline-none w-full text-xs"
               />
               <button v-if="searchQuery" @click="searchQuery = ''; page = 1" class="text-gray-400 hover:text-white">✕</button>
@@ -369,7 +393,6 @@ function toggleSort(key: keyof RealizedOptionRecord) {
 
         <!-- KPI Summary Cards Grid (4 Cards) -->
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <!-- 1. Realized P/L in Selection -->
           <div class="bg-gray-850 border border-gray-800 rounded-xl p-3">
             <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Filtered Realized P/L</div>
             <div
@@ -384,7 +407,6 @@ function toggleSort(key: keyof RealizedOptionRecord) {
             </div>
           </div>
 
-          <!-- 2. Win / Loss Record -->
           <div class="bg-gray-850 border border-gray-800 rounded-xl p-3">
             <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Win / Loss Record</div>
             <div class="text-lg sm:text-xl font-bold font-mono mt-1 text-white flex items-baseline gap-1.5">
@@ -399,17 +421,20 @@ function toggleSort(key: keyof RealizedOptionRecord) {
             </div>
           </div>
 
-          <!-- 3. Strategy Category Breakdown -->
           <div class="bg-gray-850 border border-gray-800 rounded-xl p-3">
-            <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Strategy Breakdown</div>
+            <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Outcome Breakdown</div>
             <div class="space-y-0.5 mt-1 text-[11px]">
               <div class="flex justify-between items-center">
                 <span class="text-gray-400">Expired:</span>
-                <span class="font-mono font-semibold text-emerald-400">+{{ currencyStore.formatMoney(summaryStats.expirePL) }}</span>
+                <span class="font-mono font-semibold" :class="summaryStats.expirePL >= 0 ? 'text-emerald-400' : 'text-rose-400'">
+                  {{ currencyStore.formatMoney(summaryStats.expirePL, { sign: true }) }}
+                </span>
               </div>
               <div class="flex justify-between items-center">
                 <span class="text-gray-400">Assigned:</span>
-                <span class="font-mono font-semibold text-indigo-300">+{{ currencyStore.formatMoney(summaryStats.assignPL) }}</span>
+                <span class="font-mono font-semibold" :class="summaryStats.assignPL >= 0 ? 'text-indigo-300' : 'text-rose-400'">
+                  {{ currencyStore.formatMoney(summaryStats.assignPL, { sign: true }) }}
+                </span>
               </div>
               <div class="flex justify-between items-center">
                 <span class="text-gray-400">Closed:</span>
@@ -420,44 +445,43 @@ function toggleSort(key: keyof RealizedOptionRecord) {
             </div>
           </div>
 
-          <!-- 4. Total Net Fees -->
           <div class="bg-gray-850 border border-gray-800 rounded-xl p-3">
-            <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Commissions & Fees</div>
+            <div class="text-[11px] uppercase tracking-wider text-gray-400 font-semibold">Commissions &amp; Fees</div>
             <div class="text-lg sm:text-xl font-bold font-mono mt-1 text-amber-400">
               {{ currencyStore.formatMoney(summaryStats.totalFees) }}
             </div>
             <div class="text-[10px] text-gray-400 mt-1">
-              Regulatory & contract fees deducted
+              Regulatory &amp; contract fees deducted
             </div>
           </div>
         </div>
 
-        <!-- Tabs: Trades vs Yearly Breakdown -->
+        <!-- Tabs: Trades vs Strategy Breakdown vs Yearly Breakdown -->
         <div class="flex items-center justify-between border-b border-gray-800 pt-1">
-          <div class="flex gap-2">
+          <div class="flex gap-3">
             <button
               @click="activeTab = 'trades'"
               :class="activeTab === 'trades' ? 'border-emerald-500 text-emerald-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'"
-              class="pb-2 px-1 text-xs border-b-2 transition flex items-center gap-1.5 cursor-pointer"
+              class="pb-2 px-1 text-xs border-b-2 transition cursor-pointer"
             >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-              </svg>
-              <span>Closed Trades ({{ filteredRecords.length }})</span>
+              Closed Trades ({{ filteredRecords.length }})
+            </button>
+            <button
+              @click="activeTab = 'strategy'"
+              :class="activeTab === 'strategy' ? 'border-emerald-500 text-emerald-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'"
+              class="pb-2 px-1 text-xs border-b-2 transition cursor-pointer"
+            >
+              Strategy Breakdown ({{ strategyBreakdown.length }})
             </button>
             <button
               @click="activeTab = 'yearly'"
               :class="activeTab === 'yearly' ? 'border-emerald-500 text-emerald-400 font-semibold' : 'border-transparent text-gray-400 hover:text-white'"
-              class="pb-2 px-1 text-xs border-b-2 transition flex items-center gap-1.5 cursor-pointer"
+              class="pb-2 px-1 text-xs border-b-2 transition cursor-pointer"
             >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
-              </svg>
-              <span>Yearly Breakdown</span>
+              Yearly Breakdown
             </button>
           </div>
 
-          <!-- Per Page Selector for Trades -->
           <div v-if="activeTab === 'trades'" class="flex items-center gap-2 text-xs text-gray-400 pb-2">
             <span>Show:</span>
             <select
@@ -477,7 +501,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
         <!-- TAB 1: Trades Table -->
         <div v-if="activeTab === 'trades'" class="border border-gray-800 rounded-xl overflow-hidden">
           <div class="overflow-x-auto">
-            <table class="w-full text-left border-collapse text-xs font-mono whitespace-nowrap min-w-[680px]">
+            <table class="w-full text-left border-collapse text-xs font-mono whitespace-nowrap min-w-[780px]">
               <thead>
                 <tr class="bg-gray-850 text-gray-400 uppercase text-[10px] tracking-wider border-b border-gray-800 select-none">
                   <th @click="toggleSort('date')" class="py-3 px-3 cursor-pointer hover:text-white transition">
@@ -486,18 +510,22 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                   <th @click="toggleSort('ticker')" class="py-3 px-3 cursor-pointer hover:text-white transition">
                     Underlying {{ sortKey === 'ticker' ? (sortAsc ? '↑' : '↓') : '' }}
                   </th>
-                  <th class="py-3 px-3">Contract Details</th>
+                  <th class="py-3 px-3">Strategy &amp; Contract</th>
                   <th class="py-3 px-3">Closing Action</th>
+                  <th @click="toggleSort('holdingDays')" class="py-3 px-3 text-center cursor-pointer hover:text-white transition">
+                    Days {{ sortKey === 'holdingDays' ? (sortAsc ? '↑' : '↓') : '' }}
+                  </th>
                   <th @click="toggleSort('quantity')" class="py-3 px-3 text-center cursor-pointer hover:text-white transition">
                     Qty {{ sortKey === 'quantity' ? (sortAsc ? '↑' : '↓') : '' }}
                   </th>
-                  <th class="py-3 px-3 text-right">Entry Basis</th>
-                  <th class="py-3 px-3 text-right">Exit Price</th>
-                  <th class="py-3 px-3 text-right">Fee</th>
+                  <th class="py-3 px-3 text-right">Entry</th>
+                  <th class="py-3 px-3 text-right">Exit</th>
                   <th @click="toggleSort('profit')" class="py-3 px-3 text-right cursor-pointer hover:text-white transition">
                     Realized P/L {{ sortKey === 'profit' ? (sortAsc ? '↑' : '↓') : '' }}
                   </th>
-                  <th class="py-3 px-3 text-right">Return %</th>
+                  <th @click="toggleSort('returnPct')" class="py-3 px-3 text-right cursor-pointer hover:text-white transition">
+                    Return % {{ sortKey === 'returnPct' ? (sortAsc ? '↑' : '↓') : '' }}
+                  </th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-gray-800 bg-gray-900/60 text-gray-200">
@@ -506,12 +534,25 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                 </tr>
                 <tr v-for="r in paginatedRecords" :key="r.id" class="hover:bg-gray-800/50 transition">
                   <td class="py-2.5 px-3 font-mono text-gray-400 whitespace-nowrap">{{ r.date }}</td>
-                  <td class="py-2.5 px-3 font-bold text-white whitespace-nowrap">{{ r.ticker }}</td>
-                  <td class="py-2.5 px-3 whitespace-nowrap">
-                    <span :class="r.optionType === 'Call' ? 'text-emerald-400' : 'text-amber-400'" class="font-semibold">
-                      {{ r.optionType }}
+                  <td class="py-2.5 px-3 font-bold text-white whitespace-nowrap">
+                    {{ r.ticker }}
+                    <span
+                      v-if="r.isOrphanClose"
+                      class="ml-1 px-1.5 py-0.5 rounded text-[9px] font-sans font-bold bg-rose-950 border border-rose-700 text-rose-300"
+                      title="No matching open contract found before this close"
+                    >
+                      Orphan
                     </span>
-                    <span class="font-mono text-gray-300 ml-1.5">${{ r.strike }}</span>
+                  </td>
+                  <td class="py-2.5 px-3 whitespace-nowrap">
+                    <span
+                      v-if="r.strategy"
+                      class="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold mr-1.5 border"
+                      :class="r.positionType === 'Short' ? 'bg-amber-950/60 border-amber-800/70 text-amber-300' : 'bg-sky-950/60 border-sky-800/70 text-sky-300'"
+                    >
+                      {{ r.strategy }}
+                    </span>
+                    <span class="font-mono text-gray-300">${{ r.strike }}</span>
                     <span class="text-gray-500 text-[11px] ml-1.5">Exp: {{ r.expiration }}</span>
                   </td>
                   <td class="py-2.5 px-3 whitespace-nowrap">
@@ -534,10 +575,12 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                       {{ r.action || 'Close' }}
                     </span>
                   </td>
+                  <td class="py-2.5 px-3 text-center text-gray-400">
+                    {{ r.holdingDays !== undefined ? `${r.holdingDays}d` : '—' }}
+                  </td>
                   <td class="py-2.5 px-3 text-center font-mono font-semibold text-gray-300">{{ r.quantity }}x</td>
                   <td class="py-2.5 px-3 text-right font-mono text-gray-300">{{ currencyStore.formatMoney(r.entryPrice) }}</td>
                   <td class="py-2.5 px-3 text-right font-mono text-gray-300">{{ currencyStore.formatMoney(r.closePrice) }}</td>
-                  <td class="py-2.5 px-3 text-right font-mono text-gray-400">{{ currencyStore.formatMoney(r.fee) }}</td>
                   <td
                     class="py-2.5 px-3 text-right font-mono font-bold whitespace-nowrap"
                     :class="r.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'"
@@ -555,7 +598,6 @@ function toggleSort(key: keyof RealizedOptionRecord) {
             </table>
           </div>
 
-          <!-- Footer Pagination -->
           <div
             v-if="perPage !== -1 && totalPages > 1"
             class="p-3 bg-gray-850 border-t border-gray-800 flex items-center justify-between text-xs text-gray-400"
@@ -569,7 +611,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               <button
                 @click="page = Math.max(1, page - 1)"
                 :disabled="page === 1"
-                class="px-2.5 py-1 rounded border border-gray-700 bg-gray-800 disabled:opacity-40"
+                class="px-2.5 py-1 rounded border border-gray-700 bg-gray-800 disabled:opacity-40 cursor-pointer"
               >
                 Previous
               </button>
@@ -577,7 +619,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
               <button
                 @click="page = Math.min(totalPages, page + 1)"
                 :disabled="page >= totalPages"
-                class="px-2.5 py-1 rounded border border-gray-700 bg-gray-800 disabled:opacity-40"
+                class="px-2.5 py-1 rounded border border-gray-700 bg-gray-800 disabled:opacity-40 cursor-pointer"
               >
                 Next
               </button>
@@ -585,7 +627,63 @@ function toggleSort(key: keyof RealizedOptionRecord) {
           </div>
         </div>
 
-        <!-- TAB 2: Yearly Breakdown Table -->
+        <!-- TAB 2: Strategy Breakdown Table -->
+        <div v-if="activeTab === 'strategy'" class="border border-gray-800 rounded-xl overflow-hidden">
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse text-xs font-mono whitespace-nowrap">
+              <thead class="bg-gray-850 text-gray-400 uppercase text-[10px] tracking-wider border-b border-gray-800">
+                <tr>
+                  <th class="py-3 px-4">Strategy</th>
+                  <th class="py-3 px-4 text-right">Realized P/L</th>
+                  <th class="py-3 px-4 text-right">Avg / Trade</th>
+                  <th class="py-3 px-4 text-center">Win Rate</th>
+                  <th class="py-3 px-4 text-center">Record</th>
+                  <th class="py-3 px-4 text-center">Exp / Asgn / Cls</th>
+                  <th class="py-3 px-4 text-center">Avg Hold</th>
+                  <th class="py-3 px-4 text-right">Fees</th>
+                  <th class="py-3 px-4 text-center">Action</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-gray-800 bg-gray-900/60">
+                <tr v-if="strategyBreakdown.length === 0">
+                  <td colspan="9" class="py-8 text-center text-gray-500 font-sans">No option trades in the current selection.</td>
+                </tr>
+                <tr v-for="s in strategyBreakdown" :key="s.strategy" class="hover:bg-gray-800/40">
+                  <td class="py-3 px-4 font-sans font-bold text-white">{{ s.strategy }}</td>
+                  <td class="py-3 px-4 text-right font-bold text-sm" :class="s.totalPL >= 0 ? 'text-emerald-400' : 'text-rose-400'">
+                    {{ currencyStore.formatMoney(s.totalPL, { sign: true }) }}
+                  </td>
+                  <td class="py-3 px-4 text-right" :class="s.avgPL >= 0 ? 'text-emerald-300' : 'text-rose-300'">
+                    {{ currencyStore.formatMoney(s.avgPL, { sign: true }) }}
+                  </td>
+                  <td class="py-3 px-4 text-center font-semibold text-emerald-400">{{ s.winRate.toFixed(1) }}%</td>
+                  <td class="py-3 px-4 text-center text-gray-300">
+                    <span class="text-emerald-400">{{ s.wins }}W</span> /
+                    <span class="text-rose-400">{{ s.losses }}L</span>
+                    <span class="text-gray-500 ml-1">({{ s.trades }})</span>
+                  </td>
+                  <td class="py-3 px-4 text-center text-gray-300">
+                    {{ s.expiredCount }} / {{ s.assignedCount }} / {{ s.closedCount }}
+                  </td>
+                  <td class="py-3 px-4 text-center text-gray-300">
+                    {{ s.avgHoldingDays !== null ? `${s.avgHoldingDays}d` : '—' }}
+                  </td>
+                  <td class="py-3 px-4 text-right text-amber-400">{{ currencyStore.formatMoney(s.totalFees) }}</td>
+                  <td class="py-3 px-4 text-center font-sans">
+                    <button
+                      @click="selectStrategyFromBreakdown(s.strategy)"
+                      class="px-2.5 py-1 rounded bg-purple-950 hover:bg-purple-900 border border-purple-800 text-purple-300 text-xs font-semibold transition cursor-pointer"
+                    >
+                      Filter →
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- TAB 3: Yearly Breakdown Table -->
         <div v-if="activeTab === 'yearly'" class="border border-gray-800 rounded-xl overflow-hidden">
           <div class="overflow-x-auto">
             <table class="w-full text-left border-collapse text-xs font-mono whitespace-nowrap">
@@ -614,8 +712,12 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                     <span class="text-rose-400">{{ y.losses }}L</span>
                     <span class="text-gray-500 text-[11px] ml-1">({{ y.trades }})</span>
                   </td>
-                  <td class="py-3 px-4 text-right font-mono text-emerald-400">+{{ currencyStore.formatMoney(y.expirePL) }}</td>
-                  <td class="py-3 px-4 text-right font-mono text-indigo-300">+{{ currencyStore.formatMoney(y.assignPL) }}</td>
+                  <td class="py-3 px-4 text-right font-mono" :class="y.expirePL >= 0 ? 'text-emerald-400' : 'text-rose-400'">
+                    {{ currencyStore.formatMoney(y.expirePL, { sign: true }) }}
+                  </td>
+                  <td class="py-3 px-4 text-right font-mono" :class="y.assignPL >= 0 ? 'text-indigo-300' : 'text-rose-400'">
+                    {{ currencyStore.formatMoney(y.assignPL, { sign: true }) }}
+                  </td>
                   <td class="py-3 px-4 text-right font-mono" :class="y.closePL >= 0 ? 'text-emerald-400' : 'text-rose-400'">
                     {{ currencyStore.formatMoney(y.closePL, { sign: true }) }}
                   </td>
@@ -623,7 +725,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
                   <td class="py-3 px-4 text-center font-sans">
                     <button
                       @click="setYear(y.year); activeTab = 'trades'"
-                      class="px-2.5 py-1 rounded bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-semibold transition"
+                      class="px-2.5 py-1 rounded bg-emerald-950 hover:bg-emerald-900 border border-emerald-800 text-emerald-300 text-xs font-semibold transition cursor-pointer"
                     >
                       View {{ y.year }} Trades →
                     </button>
@@ -644,7 +746,7 @@ function toggleSort(key: keyof RealizedOptionRecord) {
         <button
           type="button"
           @click="emit('close')"
-          class="px-4 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-semibold transition border border-gray-700"
+          class="px-4 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-semibold transition border border-gray-700 cursor-pointer"
         >
           Close
         </button>

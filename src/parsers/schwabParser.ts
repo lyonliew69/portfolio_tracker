@@ -36,15 +36,52 @@ export interface SchwabParseResult {
     };
 }
 
+function hashString(str: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+}
+
+function buildExistingTransferPriceMap(
+    existingTransactions: Transaction[],
+    resolveTickerFn: (t: string) => string
+): Record<string, number> {
+    const map: Record<string, number> = {};
+    existingTransactions.forEach(tx => {
+        if ((tx.price || 0) <= 0) return;
+        const ticker = resolveTickerFn(tx.ticker);
+        const key = `${ticker}_${tx.date}`;
+        // Prioritize explicit Security Transfer rows, but also remember any positive-priced Buy on same date
+        if (tx.originalAction === 'Security Transfer' || tx.action === 'Security Transfer') {
+            map[key] = tx.price;
+            if (tx.assetType === 'Option') {
+                const optKey = `${ticker}_${tx.date}_${(tx.optionType || '').toUpperCase()}_${tx.strike}_${tx.expiration}`;
+                map[optKey] = tx.price;
+            }
+        } else if (map[key] === undefined && (tx.action === 'Buy' || tx.action === 'Buy to Open')) {
+            map[key] = tx.price;
+        }
+    });
+    return map;
+}
+
 export function parseSchwabContent(
     content: string,
     fileName: string,
     options: {
         customTransferPrices?: Record<string, number>;
+        existingTransactions?: Transaction[];
         resolveTickerFn?: (t: string) => string;
     } = {}
 ): SchwabParseResult {
-    const { customTransferPrices = {}, resolveTickerFn = resolveTicker } = options;
+    const {
+        customTransferPrices = {},
+        existingTransactions = [],
+        resolveTickerFn = resolveTicker
+    } = options;
     const isJson = fileName.toLowerCase().endsWith('.json') || content.trim().startsWith('{');
     const isXml = fileName.toLowerCase().endsWith('.xml') || content.trim().startsWith('<');
 
@@ -89,6 +126,17 @@ export function parseSchwabContent(
         }
     }
 
+    const importBatchId = `schwab_batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const existingTransferPrices = buildExistingTransferPriceMap(existingTransactions, resolveTickerFn);
+    const idOccurrences = new Map<string, number>();
+
+    const makeStableId = (date: string, fingerprintParts: string[]): string => {
+        const base = `schwab_${date.replace(/-/g, '')}_${hashString(fingerprintParts.join('|'))}`;
+        const occ = (idOccurrences.get(base) || 0) + 1;
+        idOccurrences.set(base, occ);
+        return occ === 1 ? base : `${base}_${occ}`;
+    };
+
     const optRegex = /^([A-Z0-9\.]+)\s+(\d{2}\/\d{2}\/\d{4})\s+([\d\.]+)\s+([CP])$/;
     const detectedTransfersMap: Record<string, DetectedTransfer> = {};
     const parsed: Transaction[] = [];
@@ -123,6 +171,7 @@ export function parseSchwabContent(
             let mappedAction = action;
             let effPrice = price;
             const transferKey = `${ticker}_${date}`;
+            const optTransferKey = `${ticker}_${date}_${optionType.toUpperCase()}_${strike}_${expiration}`;
 
             if (['Expired', 'Assigned', 'Exchange or Exercise'].includes(action)) {
                 mappedAction = 'Expire';
@@ -130,9 +179,15 @@ export function parseSchwabContent(
                 mappedAction = 'Buy to Open';
                 let sourceLabel = 'Pending Input';
                 if (effPrice === 0) {
-                    if (customTransferPrices[transferKey] !== undefined) {
+                    if (customTransferPrices[transferKey] !== undefined && customTransferPrices[transferKey] > 0) {
                         effPrice = Number(customTransferPrices[transferKey]) || 0;
                         sourceLabel = 'Saved / Custom';
+                    } else if (existingTransferPrices[optTransferKey] !== undefined && existingTransferPrices[optTransferKey] > 0) {
+                        effPrice = existingTransferPrices[optTransferKey];
+                        sourceLabel = 'Existing Ledger';
+                    } else if (existingTransferPrices[transferKey] !== undefined && existingTransferPrices[transferKey] > 0) {
+                        effPrice = existingTransferPrices[transferKey];
+                        sourceLabel = 'Existing Ledger';
                     }
                 } else {
                     sourceLabel = 'Statement Price';
@@ -162,7 +217,10 @@ export function parseSchwabContent(
 
             parsed.push({
                 rawIndex: i,
-                id: `schwab_${date.replace(/-/g, '')}_${i}`,
+                source: 'Schwab',
+                importBatchId,
+                batchDirection: 'desc',
+                id: makeStableId(date, ['OPT', ticker, mappedAction, action, optionType, String(strike), expiration, String(qty), String(price), String(fee)]),
                 date,
                 assetType: 'Option',
                 ticker,
@@ -190,9 +248,12 @@ export function parseSchwabContent(
                 mappedAction = 'Buy';
                 let sourceLabel = 'Pending Input';
                 if (effPrice === 0) {
-                    if (customTransferPrices[transferKey] !== undefined) {
+                    if (customTransferPrices[transferKey] !== undefined && customTransferPrices[transferKey] > 0) {
                         effPrice = Number(customTransferPrices[transferKey]) || 0;
                         sourceLabel = 'Saved / Custom';
+                    } else if (existingTransferPrices[transferKey] !== undefined && existingTransferPrices[transferKey] > 0) {
+                        effPrice = existingTransferPrices[transferKey];
+                        sourceLabel = 'Existing Ledger';
                     }
                 } else {
                     sourceLabel = 'Statement Price';
@@ -223,7 +284,10 @@ export function parseSchwabContent(
 
             parsed.push({
                 rawIndex: i,
-                id: `schwab_${date.replace(/-/g, '')}_${i}`,
+                source: 'Schwab',
+                importBatchId,
+                batchDirection: 'desc',
+                id: makeStableId(date, ['STK', ticker, mappedAction, action, String(qty), String(price), String(fee)]),
                 date,
                 assetType: 'Stock',
                 ticker,

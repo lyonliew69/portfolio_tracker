@@ -19,6 +19,7 @@ const form = reactive<{
   date: string;
   ticker: string;
   action: TransactionAction;
+  originalAction: string;
   quantity: number;
   price: number;
   fee: number;
@@ -27,11 +28,13 @@ const form = reactive<{
   strike: number | null;
   expiration: string | null;
   strategyName: string | null;
+  notes: string;
 }>({
   id: '',
   date: '',
   ticker: '',
   action: 'Buy',
+  originalAction: '',
   quantity: 0,
   price: 0,
   fee: 0,
@@ -39,7 +42,8 @@ const form = reactive<{
   optionType: null,
   strike: null,
   expiration: null,
-  strategyName: null
+  strategyName: null,
+  notes: ''
 });
 
 watch(
@@ -50,6 +54,7 @@ watch(
       form.date = tx.date;
       form.ticker = tx.ticker;
       form.action = tx.action;
+      form.originalAction = tx.originalAction || '';
       form.quantity = tx.quantity;
       form.price = tx.price;
       form.fee = tx.fee || 0;
@@ -58,18 +63,21 @@ watch(
       form.strike = typeof tx.strike === 'number' ? tx.strike : (parseFloat(String(tx.strike)) || null);
       form.expiration = tx.expiration || null;
       form.strategyName = tx.strategyName || null;
+      form.notes = tx.notes || '';
     }
   },
   { immediate: true }
 );
 
 async function handleSave() {
-  if (!form.id) return;
+  if (!form.id || !props.transaction) return;
   await store.updateTransaction({
+    ...props.transaction,
     id: form.id,
     date: form.date,
     ticker: form.ticker.trim().toUpperCase(),
     action: form.action,
+    originalAction: form.originalAction || props.transaction.originalAction,
     quantity: form.quantity,
     price: form.price,
     fee: form.fee,
@@ -77,7 +85,8 @@ async function handleSave() {
     optionType: form.optionType,
     strike: form.strike,
     expiration: form.expiration,
-    strategyName: form.strategyName
+    strategyName: form.strategyName,
+    notes: form.notes || undefined
   });
   emit('close');
 }
@@ -95,9 +104,23 @@ async function handleSave() {
             </svg>
             Edit Transaction
           </h3>
-          <p class="text-gray-400 mt-0.5">Modify date, quantity, price, or fee for this trade.</p>
+          <p class="text-gray-400 mt-0.5">Modify date, quantity, price, or fee. Metadata is preserved automatically.</p>
         </div>
         <button @click="emit('close')" class="text-gray-400 hover:text-white text-lg font-bold">✕</button>
+      </div>
+
+      <!-- Preserved Metadata Strip -->
+      <div
+        v-if="transaction.originalAction || transaction.source"
+        class="flex flex-wrap items-center gap-1.5 bg-gray-900/70 border border-gray-700/70 rounded-lg px-2.5 py-1.5 text-[11px]"
+      >
+        <span v-if="transaction.source" class="px-1.5 py-0.5 rounded bg-indigo-950/70 border border-indigo-800/70 text-indigo-300 font-semibold">
+          {{ transaction.source }}
+        </span>
+        <span v-if="transaction.originalAction" class="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-800/60 text-amber-300 font-mono">
+          Origin: {{ transaction.originalAction }}
+        </span>
+        <span class="text-gray-500 ml-auto font-mono text-[10px]">{{ transaction.assetType }}</span>
       </div>
 
       <form @submit.prevent="handleSave" class="space-y-3">
@@ -124,11 +147,31 @@ async function handleSave() {
               <option value="Sell to Close">Sell to Close</option>
               <option value="Expire">Expire</option>
               <option value="Assigned">Assigned</option>
+              <option value="Exchange or Exercise">Exchange or Exercise</option>
             </select>
           </div>
           <div>
             <label class="block text-gray-400 mb-1">{{ form.assetType === 'Stock' ? 'Shares' : 'Contracts' }}</label>
             <input type="number" step="any" v-model.number="form.quantity" required min="0" class="w-full bg-gray-700 border border-gray-600 rounded p-2 text-white font-mono" />
+          </div>
+        </div>
+
+        <!-- Option Contract Details -->
+        <div v-if="form.assetType === 'Option'" class="grid grid-cols-3 gap-2 bg-gray-900/50 border border-gray-700/70 rounded-lg p-2.5">
+          <div>
+            <label class="block text-gray-400 mb-1 text-[10px] uppercase">Type</label>
+            <select v-model="form.optionType" class="w-full bg-gray-700 border border-gray-600 rounded p-1.5 text-white">
+              <option value="Call">Call</option>
+              <option value="Put">Put</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-gray-400 mb-1 text-[10px] uppercase">Strike ($)</label>
+            <input type="number" step="any" v-model.number="form.strike" class="w-full bg-gray-700 border border-gray-600 rounded p-1.5 text-white font-mono" />
+          </div>
+          <div>
+            <label class="block text-gray-400 mb-1 text-[10px] uppercase">Expiration</label>
+            <input type="date" v-model="form.expiration" class="w-full bg-gray-700 border border-gray-600 rounded p-1.5 text-white font-mono" />
           </div>
         </div>
 
@@ -141,6 +184,11 @@ async function handleSave() {
             <label class="block text-gray-400 mb-1">Fee ($)</label>
             <input type="number" step="any" v-model.number="form.fee" required min="0" class="w-full bg-gray-700 border border-gray-600 rounded p-2 text-white font-mono" />
           </div>
+        </div>
+
+        <div>
+          <label class="block text-gray-400 mb-1">Notes (optional)</label>
+          <input type="text" v-model="form.notes" placeholder="Add reconciliation notes..." class="w-full bg-gray-700 border border-gray-600 rounded p-2 text-white placeholder-gray-500" />
         </div>
 
         <div class="flex justify-end gap-2 pt-3 border-t border-gray-700">

@@ -1,14 +1,11 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
+import { computeDataHealthReport, getTransactionIssueBadges } from '../engine/auditEngine';
 import {
-    computeOpenOptionsSummary,
-    computeOptionHoldings,
-    computeRealizedOptionsRecords
+    analyzeOptionsLedger,
+    computeOpenOptionsSummary
 } from '../engine/optionsEngine';
-import {
-    computeRealizedStockRecords,
-    computeStockHoldings
-} from '../engine/taxLots';
+import { analyzeStockLedger } from '../engine/taxLots';
 import { showNotification } from '../services/notification';
 import {
     getStoredFileHandle,
@@ -21,16 +18,24 @@ import {
     verifyPermission,
     writeFile
 } from '../services/storage';
-import { useMarketStore } from './market';
 import type {
     CostBasisMethod,
+    DataHealthReport,
     OpenOptionsSummary,
     OptionHolding,
     RealizedOptionRecord,
     RealizedStockRecord,
     StockHolding,
+    StockLot,
     Transaction
 } from '../types/portfolio';
+import { useMarketStore } from './market';
+
+export interface UndoSnapshot {
+    label: string;
+    timestamp: string;
+    transactions: Transaction[];
+}
 
 function getLocalItem(key: string): string | null {
     try {
@@ -47,6 +52,16 @@ function setLocalItem(key: string, value: string): void {
     try {
         if (typeof window !== 'undefined' && window.localStorage) {
             window.localStorage.setItem(key, value);
+        }
+    } catch {
+        // ignore
+    }
+}
+
+function removeLocalItem(key: string): void {
+    try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.removeItem(key);
         }
     } catch {
         // ignore
@@ -76,6 +91,46 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         if (savedAliases) tickerAliases.value = JSON.parse(savedAliases);
     } catch {
         // ignore
+    }
+
+    // Undo Snapshot State
+    const lastSnapshot = ref<UndoSnapshot | null>(null);
+    try {
+        const savedSnap = getLocalItem('tx_undo_snapshot');
+        if (savedSnap) {
+            const parsed = JSON.parse(savedSnap);
+            if (parsed && Array.isArray(parsed.transactions)) {
+                lastSnapshot.value = parsed;
+            }
+        }
+    } catch {
+        // ignore
+    }
+
+    const canUndo = computed(() => lastSnapshot.value !== null);
+
+    function createSnapshot(label: string) {
+        const snap: UndoSnapshot = {
+            label,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+            transactions: JSON.parse(JSON.stringify(transactions.value))
+        };
+        lastSnapshot.value = snap;
+        setLocalItem('tx_undo_snapshot', JSON.stringify(snap));
+    }
+
+    async function undoLastChange() {
+        if (!lastSnapshot.value) return;
+        const snap = lastSnapshot.value;
+        lastSnapshot.value = null;
+        removeLocalItem('tx_undo_snapshot');
+        await saveTransactions(snap.transactions);
+        showNotification(`Restored ${snap.transactions.length} transactions (undid: ${snap.label}).`, 'info');
+    }
+
+    function clearUndoSnapshot() {
+        lastSnapshot.value = null;
+        removeLocalItem('tx_undo_snapshot');
     }
 
     // Storage status
@@ -158,9 +213,35 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         }
     }
 
-    // Computeds using Pure TypeScript Accounting Engine
-    const stockHoldings = computed<StockHolding[]>(() => {
-        return computeStockHoldings(transactions.value, marketPrices.value, costBasisMethod.value, resolveTicker);
+    // Unified Single-Pass Pure TypeScript Accounting Computeds
+    const stockAnalysis = computed(() => {
+        return analyzeStockLedger(transactions.value, marketPrices.value, costBasisMethod.value, resolveTicker);
+    });
+
+    const optionsAnalysis = computed(() => {
+        return analyzeOptionsLedger(transactions.value, resolveTicker);
+    });
+
+    const stockHoldings = computed<StockHolding[]>(() => stockAnalysis.value.holdings);
+    const openStockLotsByTicker = computed<Record<string, StockLot[]>>(() => stockAnalysis.value.openLotsByTicker);
+    const realizedStockRecords = computed<RealizedStockRecord[]>(() => stockAnalysis.value.realizedRecords);
+
+    const optionHoldings = computed<OptionHolding[]>(() => optionsAnalysis.value.holdings);
+    const realizedOptionsRecords = computed<RealizedOptionRecord[]>(() => optionsAnalysis.value.realizedRecords);
+
+    const openOptionsSummary = computed<OpenOptionsSummary>(() => {
+        return computeOpenOptionsSummary(optionHoldings.value);
+    });
+
+    const dataHealthReport = computed<DataHealthReport>(() => {
+        return computeDataHealthReport(transactions.value, {
+            costBasisMethod: costBasisMethod.value,
+            resolveTickerFn: resolveTicker
+        });
+    });
+
+    const transactionIssueBadges = computed(() => {
+        return getTransactionIssueBadges(dataHealthReport.value);
     });
 
     const uniqueStockTickers = computed<string[]>(() => {
@@ -179,22 +260,6 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         return Array.from(list)
             .filter(t => activeTickers.has(t) || !marketStore.hiddenTickers.includes(t))
             .sort((a, b) => a.localeCompare(b));
-    });
-
-    const optionHoldings = computed<OptionHolding[]>(() => {
-        return computeOptionHoldings(transactions.value, resolveTicker);
-    });
-
-    const openOptionsSummary = computed<OpenOptionsSummary>(() => {
-        return computeOpenOptionsSummary(optionHoldings.value);
-    });
-
-    const realizedStockRecords = computed<RealizedStockRecord[]>(() => {
-        return computeRealizedStockRecords(transactions.value, costBasisMethod.value, resolveTicker);
-    });
-
-    const realizedOptionsRecords = computed<RealizedOptionRecord[]>(() => {
-        return computeRealizedOptionsRecords(transactions.value, resolveTicker);
     });
 
     const realizedStockPL = computed<number>(() => {
@@ -236,6 +301,7 @@ export const usePortfolioStore = defineStore('portfolio', () => {
 
         const resolved = resolveTicker(tx.ticker);
         const newTx: Transaction = {
+            source: 'Manual',
             ...tx,
             id,
             ticker: resolved,
@@ -254,18 +320,23 @@ export const usePortfolioStore = defineStore('portfolio', () => {
     }
 
     async function updateTransaction(updatedTx: Transaction) {
-        const mult = updatedTx.assetType === 'Stock' ? 1 : 100;
-        const gross = (updatedTx.quantity || 0) * (updatedTx.price || 0) * mult;
-        const fee = updatedTx.fee || 0;
-        const isInbound = ['Buy', 'Buy to Open', 'Buy to Close', 'Expire', 'Expired', 'Assigned', 'Exchange or Exercise'].includes(updatedTx.action);
-        const totalValue = isInbound ? (gross + fee) : (gross - fee);
-
         const idx = transactions.value.findIndex(t => t.id === updatedTx.id);
         if (idx !== -1) {
+            const existing = transactions.value[idx];
+            const mergedTx: Transaction = {
+                ...existing,
+                ...updatedTx,
+                ticker: resolveTicker(updatedTx.ticker)
+            };
+            const mult = mergedTx.assetType === 'Stock' ? 1 : 100;
+            const gross = (mergedTx.quantity || 0) * (mergedTx.price || 0) * mult;
+            const fee = mergedTx.fee || 0;
+            const isInbound = ['Buy', 'Buy to Open', 'Buy to Close', 'Expire', 'Expired', 'Assigned', 'Exchange or Exercise'].includes(mergedTx.action);
+            const totalValue = isInbound ? (gross + fee) : (gross - fee);
+
             const next = [...transactions.value];
             next[idx] = {
-                ...updatedTx,
-                ticker: resolveTicker(updatedTx.ticker),
+                ...mergedTx,
                 totalValue: Number(totalValue.toFixed(2))
             };
             await saveTransactions(next);
@@ -282,12 +353,48 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         }
     }
 
+    async function deleteTransactionsBulk(ids: Array<string | number>, label = 'Bulk delete') {
+        const idSet = new Set(ids.map(String));
+        if (idSet.size === 0) return 0;
+        createSnapshot(label);
+        const before = transactions.value.length;
+        const next = transactions.value.filter(t => !idSet.has(String(t.id)));
+        const removed = before - next.length;
+        if (removed > 0) {
+            await saveTransactions(next);
+            showNotification(`Removed ${removed} transaction(s). You can undo this change if needed.`, 'info');
+        }
+        return removed;
+    }
+
+    async function commitImportedTransactions(newTransactions: Transaction[], label = 'Broker import') {
+        createSnapshot(label);
+        await saveTransactions(newTransactions);
+    }
+
+    async function recordQuickExpiration(holding: OptionHolding) {
+        const expireDate = holding.expiration || new Date().toISOString().split('T')[0];
+        await addTransaction({
+            date: expireDate,
+            assetType: holding.assetType,
+            ticker: holding.symbol,
+            action: 'Expire',
+            originalAction: 'Expired',
+            quantity: holding.quantity,
+            price: 0,
+            fee: 0,
+            optionType: holding.optionType,
+            strike: holding.strike,
+            expiration: holding.expiration,
+            strategyName: holding.strategyName
+        });
+    }
+
     async function clearAllData() {
+        createSnapshot('Clear all data');
         await saveTransactions([]);
         marketPrices.value = {};
-        if (typeof window !== 'undefined' && window.localStorage) {
-            window.localStorage.removeItem('tx_market_prices');
-        }
+        removeLocalItem('tx_market_prices');
         showNotification('Cleared all transaction history.', 'warning');
     }
 
@@ -495,6 +602,7 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         try {
             const parsed = JSON.parse(jsonContent);
             if (Array.isArray(parsed)) {
+                createSnapshot(`Restore ${fileNameHint}`);
                 await saveTransactions(parsed);
                 showNotification(`Restored ${parsed.length} transactions from ${fileNameHint}`, 'success');
             } else {
@@ -512,6 +620,8 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         marketPrices,
         costBasisMethod,
         tickerAliases,
+        lastSnapshot,
+        canUndo,
         fileHandle,
         fileName,
         fileStatus,
@@ -528,6 +638,7 @@ export const usePortfolioStore = defineStore('portfolio', () => {
 
         // Computeds
         stockHoldings,
+        openStockLotsByTicker,
         uniqueStockTickers,
         optionHoldings,
         openOptionsSummary,
@@ -540,6 +651,8 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         stockCostBasis,
         stockUnrealizedPL,
         totalPortfolioNetPL,
+        dataHealthReport,
+        transactionIssueBadges,
 
         // Actions
         resolveTicker,
@@ -551,6 +664,12 @@ export const usePortfolioStore = defineStore('portfolio', () => {
         addTransaction,
         updateTransaction,
         deleteTransaction,
+        deleteTransactionsBulk,
+        commitImportedTransactions,
+        recordQuickExpiration,
+        createSnapshot,
+        undoLastChange,
+        clearUndoSnapshot,
         clearAllData,
         startRollOption,
         cancelRoll,

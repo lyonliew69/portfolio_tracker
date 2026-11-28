@@ -30,24 +30,63 @@ export interface IbkrParseResult {
     };
 }
 
+function hashString(str: string): string {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+}
+
+function buildExistingTransferPriceMap(
+    existingTransactions: Transaction[],
+    resolveTickerFn: (t: string) => string
+): Record<string, number> {
+    const map: Record<string, number> = {};
+    existingTransactions.forEach(tx => {
+        if ((tx.price || 0) <= 0) return;
+        const ticker = resolveTickerFn(tx.ticker);
+        const key = `${ticker}_${tx.date}`;
+        if (tx.originalAction === 'Security Transfer' || tx.action === 'Security Transfer') {
+            map[key] = tx.price;
+        } else if (map[key] === undefined && (tx.action === 'Buy' || tx.action === 'Buy to Open')) {
+            map[key] = tx.price;
+        }
+    });
+    return map;
+}
+
 export function parseIbkrContent(
     content: string,
     fileName: string,
     options: {
         customFxRates?: Record<string, number>;
         customTransferPrices?: Record<string, number>;
+        existingTransactions?: Transaction[];
         resolveTickerFn?: (t: string) => string;
     } = {}
 ): IbkrParseResult {
     const {
         customFxRates = {},
         customTransferPrices = {},
+        existingTransactions = [],
         resolveTickerFn = resolveTicker
     } = options;
 
     if (!content || (!content.includes('tblTransactions_') && !content.includes('Activity Statement'))) {
         throw new Error('Unsupported file format. Please upload an Interactive Brokers (IBKR) Activity Statement HTML report.');
     }
+
+    const importBatchId = `ibkr_batch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const existingTransferPrices = buildExistingTransferPriceMap(existingTransactions, resolveTickerFn);
+    const idOccurrences = new Map<string, number>();
+    const makeStableId = (date: string, tag: string, parts: string[]): string => {
+        const base = `ibkr_${date.replace(/-/g, '')}_${tag}_${hashString(parts.join('|'))}`;
+        const occ = (idOccurrences.get(base) || 0) + 1;
+        idOccurrences.set(base, occ);
+        return occ === 1 ? base : `${base}_${occ}`;
+    };
 
     // Metadata extraction
     let fromDate = '';
@@ -197,8 +236,11 @@ export function parseIbkrContent(
                         : (gross - optFeeUsd);
 
                     parsed.push({
-                        rawIndex: rawIdx,
-                        id: `ibkr_${date.replace(/-/g, '')}_${rawIdx++}`,
+                        rawIndex: rawIdx++,
+                        source: 'IBKR',
+                        importBatchId,
+                        batchDirection: 'asc',
+                        id: makeStableId(date, 'opt', [ticker, action, optionType, String(strike), expiration, time, String(qty), String(optPriceUsd), String(optFeeUsd)]),
                         date,
                         time,
                         assetType: 'Option',
@@ -239,8 +281,11 @@ export function parseIbkrContent(
                     const totalValue = action === 'Buy' ? (gross + stockFeeUsd) : (gross - stockFeeUsd);
 
                     parsed.push({
-                        rawIndex: rawIdx,
-                        id: `ibkr_${date.replace(/-/g, '')}_${rawIdx++}`,
+                        rawIndex: rawIdx++,
+                        source: 'IBKR',
+                        importBatchId,
+                        batchDirection: 'asc',
+                        id: makeStableId(date, 'stk', [ticker, action, time, String(qty), String(stockPriceUsd), String(stockFeeUsd)]),
                         date,
                         time,
                         assetType: 'Stock',
@@ -312,9 +357,12 @@ export function parseIbkrContent(
                     let effPrice = 0.00;
                     let sourceLabel = 'Pending Input';
 
-                    if (customTransferPrices[transferKey] !== undefined) {
+                    if (customTransferPrices[transferKey] !== undefined && customTransferPrices[transferKey] > 0) {
                         effPrice = Number(customTransferPrices[transferKey]) || 0;
                         sourceLabel = 'Saved / Custom';
+                    } else if (existingTransferPrices[transferKey] !== undefined && existingTransferPrices[transferKey] > 0) {
+                        effPrice = existingTransferPrices[transferKey];
+                        sourceLabel = 'Existing Ledger';
                     }
 
                     const action = isOption ? (rawQty > 0 ? 'Buy to Open' : 'Sell to Open') : (rawQty > 0 ? 'Buy' : 'Sell');
@@ -335,8 +383,11 @@ export function parseIbkrContent(
                     });
 
                     parsed.push({
-                        rawIndex: rawIdx,
-                        id: `ibkr_${date.replace(/-/g, '')}_xfer_${rawIdx++}`,
+                        rawIndex: rawIdx++,
+                        source: 'IBKR',
+                        importBatchId,
+                        batchDirection: 'asc',
+                        id: makeStableId(date, 'xfer', [ticker, action, String(qty), optionDetails]),
                         date,
                         time: '00:00:00',
                         assetType: isOption ? 'Option' : 'Stock',
@@ -382,8 +433,11 @@ export function parseIbkrContent(
                     const qty = Math.abs(parseFloat((tds[4] || tds[3] || '0').replace(/,/g, '')) || 0);
                     if (sym && date && qty > 0) {
                         parsed.push({
-                            rawIndex: rawIdx,
-                            id: `ibkr_${date.replace(/-/g, '')}_split_${rawIdx++}`,
+                            rawIndex: rawIdx++,
+                            source: 'IBKR',
+                            importBatchId,
+                            batchDirection: 'asc',
+                            id: makeStableId(date, 'split', [sym, String(qty)]),
                             date,
                             time: '00:00:00',
                             assetType: 'Stock',

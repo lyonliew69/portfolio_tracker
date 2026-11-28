@@ -28,6 +28,7 @@ const emit = defineEmits<{
   (e: 'open-currency-modal'): void;
   (e: 'open-settings-modal'): void;
   (e: 'open-clear-confirm'): void;
+  (e: 'open-data-health'): void;
 }>();
 
 const hasAiReport = computed(() => {
@@ -128,6 +129,21 @@ function handleIbkrFileSelect(event: Event) {
             :class="portfolioStore.fileStatus === 'active' ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'"
           ></span>
           <span>{{ portfolioStore.fileName || 'Local Browser Storage' }}</span>
+        </button>
+
+        <!-- 1b. Data Health Audit Pill -->
+        <button
+          @click="emit('open-data-health')"
+          class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer"
+          :class="portfolioStore.dataHealthReport.totalIssues === 0 ? 'bg-emerald-950/40 border-emerald-800/70 text-emerald-300 hover:bg-emerald-900/50' : 'bg-amber-950/70 border-amber-600/80 text-amber-200 hover:bg-amber-900/70'"
+          title="Inspect ledger data health, duplicates, oversells & option anomalies"
+        >
+          <span
+            class="w-2 h-2 rounded-full"
+            :class="portfolioStore.dataHealthReport.totalIssues === 0 ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'"
+          ></span>
+          <span v-if="portfolioStore.dataHealthReport.totalIssues === 0">Health 100%</span>
+          <span v-else>{{ portfolioStore.dataHealthReport.totalIssues }} Issue{{ portfolioStore.dataHealthReport.totalIssues === 1 ? '' : 's' }}</span>
         </button>
 
         <!-- 2. AI Deep Research Button -->
