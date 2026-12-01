@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
+import {
+  DEFAULT_GEMINI_MODEL,
+  discoverGeminiModels,
+  GEMINI_MODEL_PRESETS,
+  testGeminiConnection,
+  type GeminiModelOption
+} from '../../services/geminiAi';
 import { showNotification } from '../../services/notification';
 import { useMarketStore } from '../../stores/market';
 
@@ -14,22 +21,85 @@ const emit = defineEmits<{
 const marketStore = useMarketStore();
 
 const geminiApiKey = ref(marketStore.geminiApiKey);
+const geminiModel = ref(marketStore.geminiModel || DEFAULT_GEMINI_MODEL);
+const customModelId = ref('');
+const useCustomModel = ref(false);
+const discoveredModels = ref<GeminiModelOption[]>([]);
+const isDiscoveringModels = ref(false);
+
 const apiKey = ref(marketStore.finnhubApiKey);
 const priceProvider = ref<'finnhub' | 'gemini' | 'auto'>(marketStore.priceProvider);
 
 const isTestingGemini = ref(false);
 const isTestingFinnhub = ref(false);
 
+const allModelOptions = computed<GeminiModelOption[]>(() => {
+  const seen = new Set<string>();
+  const combined: GeminiModelOption[] = [];
+  for (const item of [...GEMINI_MODEL_PRESETS, ...discoveredModels.value]) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      combined.push(item);
+    }
+  }
+  return combined;
+});
+
+const selectedModelDescription = computed(() => {
+  if (useCustomModel.value) {
+    return 'Custom Gemini model ID (automatically cascades to active fallback models if unavailable).';
+  }
+  const found = allModelOptions.value.find((m) => m.id === geminiModel.value);
+  return found?.description || 'Active Gemini model.';
+});
+
+const effectiveModelId = computed(() => {
+  if (useCustomModel.value) {
+    return customModelId.value.trim() || DEFAULT_GEMINI_MODEL;
+  }
+  return geminiModel.value || DEFAULT_GEMINI_MODEL;
+});
+
+function syncFromStore() {
+  geminiApiKey.value = marketStore.geminiApiKey;
+  const savedModel = marketStore.geminiModel || DEFAULT_GEMINI_MODEL;
+  const inPresets = allModelOptions.value.some((m) => m.id === savedModel);
+  if (inPresets) {
+    useCustomModel.value = false;
+    geminiModel.value = savedModel;
+    customModelId.value = '';
+  } else {
+    useCustomModel.value = true;
+    customModelId.value = savedModel;
+    geminiModel.value = '__custom__';
+  }
+  apiKey.value = marketStore.finnhubApiKey;
+  priceProvider.value = marketStore.priceProvider;
+}
+
 watch(
   () => props.show,
   (visible) => {
     if (visible) {
-      geminiApiKey.value = marketStore.geminiApiKey;
-      apiKey.value = marketStore.finnhubApiKey;
-      priceProvider.value = marketStore.priceProvider;
+      syncFromStore();
     }
   }
 );
+
+function handleModelSelectChange() {
+  if (geminiModel.value === '__custom__') {
+    useCustomModel.value = true;
+  } else {
+    useCustomModel.value = false;
+    marketStore.setGeminiModel(geminiModel.value);
+  }
+}
+
+function saveCustomModel() {
+  if (customModelId.value.trim()) {
+    marketStore.setGeminiModel(customModelId.value.trim());
+  }
+}
 
 function saveGeminiApiKey() {
   marketStore.setGeminiKey(geminiApiKey.value);
@@ -43,6 +113,27 @@ function savePriceProvider() {
   marketStore.setPriceProvider(priceProvider.value);
 }
 
+async function handleDiscoverModels() {
+  if (!geminiApiKey.value || !geminiApiKey.value.trim()) {
+    showNotification('Please enter a Gemini API Key first.', 'error');
+    return;
+  }
+  isDiscoveringModels.value = true;
+  try {
+    const models = await discoverGeminiModels(geminiApiKey.value);
+    discoveredModels.value = models;
+    if (models.length > 0) {
+      showNotification(`Found ${models.length} active Gemini model(s) on your API key.`, 'success');
+    } else {
+      showNotification('Connected, but no additional active Gemini models were returned.', 'info');
+    }
+  } catch (err: any) {
+    showNotification(`Model discovery failed: ${err.message}`, 'error');
+  } finally {
+    isDiscoveringModels.value = false;
+  }
+}
+
 async function testGeminiKey() {
   if (!geminiApiKey.value || !geminiApiKey.value.trim()) {
     showNotification('Please enter a Gemini API Key first.', 'error');
@@ -50,38 +141,16 @@ async function testGeminiKey() {
   }
   isTestingGemini.value = true;
   try {
-    const key = geminiApiKey.value.trim();
-    const candidateModels = ['gemini-3.8-flash', 'gemini-4-argon', 'gemini-flash-latest', 'gemini-3.7-flash'];
-    let success = false;
-    let lastError = '';
-
-    for (const model of candidateModels) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ parts: [{ text: 'Test connection. Respond with JSON: {"status": "ok"}' }] }] })
-        });
-        const data = await res.json().catch(() => ({}));
-        if (res.ok) {
-          const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text && text.includes('ok')) {
-            saveGeminiApiKey();
-            showNotification('Google Gemini API Key is valid and working!', 'success');
-            success = true;
-            break;
-          }
-        } else {
-          lastError = data?.error?.message || `HTTP ${res.status}`;
-        }
-      } catch (err: any) {
-        lastError = err.message;
-      }
-    }
-
-    if (!success) {
-      showNotification(`Gemini test failed: ${lastError || 'Invalid response'}`, 'error');
+    const res = await testGeminiConnection(geminiApiKey.value, effectiveModelId.value);
+    if (res.ok) {
+      saveGeminiApiKey();
+      marketStore.setGeminiModel(effectiveModelId.value);
+      showNotification(
+        `Google Gemini API Key is valid! Responded via ${res.modelUsed || effectiveModelId.value}.`,
+        'success'
+      );
+    } else {
+      showNotification(`Gemini test failed: ${res.error || 'Invalid response'}`, 'error');
     }
   } catch (e: any) {
     showNotification(`Gemini test failed: ${e.message}`, 'error');
@@ -120,6 +189,7 @@ async function testFinnhubKey() {
 
 function handleDone() {
   saveGeminiApiKey();
+  marketStore.setGeminiModel(effectiveModelId.value);
   saveApiKey();
   savePriceProvider();
   emit('close');
@@ -148,17 +218,17 @@ function handleDone() {
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
               </svg>
             </span>
-            API & AI Configuration
+            API &amp; AI Configuration
           </h3>
           <p class="text-xs text-gray-400 mt-0.5">
-            Configure Google Gemini AI and Finnhub providers for real-time quotes and historical pricing.
+            Configure Google Gemini AI models and Finnhub providers for deep research and live quotes.
           </p>
         </div>
         <button @click="emit('close')" class="text-gray-400 hover:text-white text-lg font-bold cursor-pointer">✕</button>
       </div>
 
       <!-- Google Gemini Section -->
-      <div class="bg-gray-900/60 border border-indigo-500/30 rounded-lg p-4 space-y-2.5">
+      <div class="bg-gray-900/60 border border-indigo-500/30 rounded-lg p-4 space-y-3">
         <div class="flex items-center justify-between">
           <div class="flex items-center gap-2">
             <span
@@ -169,7 +239,7 @@ function handleDone() {
             <span
               class="text-[10px] px-2 py-0.5 rounded bg-indigo-950/60 border border-indigo-800 text-indigo-300"
             >
-              Fast Batch & Historical
+              Gemini 4 Neon Primary
             </span>
           </div>
           <a
@@ -178,12 +248,14 @@ function handleDone() {
             rel="noopener noreferrer"
             class="text-[11px] text-indigo-400 hover:text-indigo-300 underline flex items-center gap-1"
           >
-            Get Free Key ↗
+            Get API Key ↗
           </a>
         </div>
         <p class="text-xs text-gray-400">
-          Enables single-call batch quote syncing (all stocks in 1–2 seconds) and intelligent historical transfer cost basis resolution.
+          Powers AI Deep Research with Google Search Grounding, automatic fallback on quota limits, and live model discovery.
         </p>
+
+        <!-- API Key Input -->
         <div class="flex gap-2">
           <input
             type="password"
@@ -200,6 +272,61 @@ function handleDone() {
           >
             {{ isTestingGemini ? 'Testing...' : 'Test Key' }}
           </button>
+        </div>
+
+        <!-- Model Selection & Live Discovery -->
+        <div class="pt-2 border-t border-gray-800 space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="text-[11px] font-semibold uppercase tracking-wider text-gray-300">
+              Preferred Gemini Model
+            </label>
+            <button
+              type="button"
+              @click="handleDiscoverModels"
+              :disabled="isDiscoveringModels || !geminiApiKey"
+              class="text-[11px] text-indigo-400 hover:text-indigo-300 disabled:text-gray-600 font-semibold transition cursor-pointer flex items-center gap-1"
+              title="Query Google /v1beta/models to discover all active models available on your key"
+            >
+              <span>{{ isDiscoveringModels ? 'Discovering...' : '↻ Refresh Live Models' }}</span>
+            </button>
+          </div>
+
+          <select
+            v-model="geminiModel"
+            @change="handleModelSelectChange"
+            class="w-full bg-gray-800 border border-gray-600 focus:border-indigo-500 rounded p-2 text-xs text-white focus:outline-none cursor-pointer"
+          >
+            <optgroup label="Recommended Smart Cascades & Active Presets">
+              <option v-for="m in GEMINI_MODEL_PRESETS" :key="m.id" :value="m.id">
+                {{ m.label }}
+              </option>
+            </optgroup>
+            <optgroup v-if="discoveredModels.length > 0" label="Live Discovered on Your Key">
+              <option
+                v-for="m in discoveredModels.filter(d => !GEMINI_MODEL_PRESETS.some(p => p.id === d.id))"
+                :key="m.id"
+                :value="m.id"
+              >
+                {{ m.label }}
+              </option>
+            </optgroup>
+            <optgroup label="Advanced">
+              <option value="__custom__">Custom Model ID...</option>
+            </optgroup>
+          </select>
+
+          <input
+            v-if="useCustomModel"
+            type="text"
+            v-model="customModelId"
+            @change="saveCustomModel"
+            placeholder="Enter exact model ID (e.g. gemini-4-carbon)"
+            class="w-full bg-gray-800 border border-indigo-500/60 focus:border-indigo-400 rounded p-2 text-xs text-white focus:outline-none font-mono"
+          />
+
+          <p class="text-[11px] text-gray-400 leading-relaxed">
+            {{ selectedModelDescription }}
+          </p>
         </div>
       </div>
 

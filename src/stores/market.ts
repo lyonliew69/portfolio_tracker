@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
-import { fetchGeminiBatchPrices } from '../services/geminiAi';
+import { DEFAULT_GEMINI_MODEL, fetchGeminiBatchPrices } from '../services/geminiAi';
 import { syncFinnhubWatchlist } from '../services/marketData';
 import { showNotification } from '../services/notification';
 
@@ -29,6 +29,7 @@ export const useMarketStore = defineStore('market', () => {
     // API Keys & Provider Settings
     const finnhubApiKey = ref<string>(getLocalItem('finnhub_api_key') || getLocalItem('api_key') || '');
     const geminiApiKey = ref<string>(getLocalItem('gemini_api_key') || '');
+    const geminiModel = ref<string>(getLocalItem('gemini_model') || DEFAULT_GEMINI_MODEL);
     const priceProvider = ref<'finnhub' | 'gemini' | 'auto'>(
         (getLocalItem('price_provider') as any) || 'finnhub'
     );
@@ -79,6 +80,12 @@ export const useMarketStore = defineStore('market', () => {
     function setGeminiKey(key: string) {
         geminiApiKey.value = key.trim();
         setLocalItem('gemini_api_key', key.trim());
+    }
+
+    function setGeminiModel(model: string) {
+        const clean = (model || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+        geminiModel.value = clean;
+        setLocalItem('gemini_model', clean);
     }
 
     function setPriceProvider(provider: 'finnhub' | 'gemini' | 'auto') {
@@ -231,7 +238,7 @@ export const useMarketStore = defineStore('market', () => {
                 if (!isAuto) {
                     showNotification('Fetching stock prices via Google Gemini AI...', 'success');
                 }
-                const quotes = await fetchGeminiBatchPrices(symbols, geminiApiKey.value);
+                const quotes = await fetchGeminiBatchPrices(symbols, geminiApiKey.value, geminiModel.value);
                 let updated = 0;
                 for (const sym of symbols) {
                     if (quotes[sym] !== undefined && quotes[sym] > 0) {
@@ -307,6 +314,7 @@ export const useMarketStore = defineStore('market', () => {
         // State
         finnhubApiKey,
         geminiApiKey,
+        geminiModel,
         priceProvider,
         isSyncing,
         autoSyncEnabled,
@@ -320,6 +328,7 @@ export const useMarketStore = defineStore('market', () => {
         // Actions
         setFinnhubKey,
         setGeminiKey,
+        setGeminiModel,
         setPriceProvider,
         setIntervalMinutes,
         hideTicker,
